@@ -31,7 +31,7 @@ data class CampaignUpdate(
 )
 
 @Serializable
-enum class CampaignCategory { FOREST, COASTAL }
+enum class CampaignCategory { FOREST, COASTAL, URBAN }
 
 @Serializable
 enum class CampaignStatus { DRAFT, PENDING_REVIEW, ACTIVE, PAUSED, COMPLETED, REJECTED }
