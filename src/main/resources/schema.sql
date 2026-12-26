@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     title TEXT NOT NULL,
     description TEXT NOT NULL,
     location TEXT NOT NULL,
-    category TEXT NOT NULL CHECK (category IN ('FOREST', 'COASTAL')),
+    category TEXT NOT NULL CHECK (category IN ('FOREST', 'COASTAL', 'URBAN')),
     image_url TEXT,
     organizer_id TEXT NOT NULL REFERENCES organizers(id),
     is_land_verified BOOLEAN NOT NULL DEFAULT FALSE,
@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
 );
 
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS reserved_tree_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE campaigns DROP CONSTRAINT IF EXISTS campaigns_category_check;
+ALTER TABLE campaigns ADD CONSTRAINT campaigns_category_check CHECK (category IN ('FOREST', 'COASTAL', 'URBAN'));
 
 CREATE TABLE IF NOT EXISTS campaign_species (
     campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,

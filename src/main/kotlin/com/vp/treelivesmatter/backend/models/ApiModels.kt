@@ -30,7 +30,7 @@ data class ProfileUpdateRequest(
 data class CreateDonationRequest(
     val campaignId: String,
     val treeCount: Int,
-    val paymentMethod: PaymentMethod
+    val paymentMethod: PaymentMethod = PaymentMethod.OTHER
 )
 
 @Serializable
@@ -81,3 +81,10 @@ data class PendingPaymentReview(
     val donorDisplayName: String,
     val campaignTitle: String
 )
+
+@Serializable
+data class CreateCampaignUpdateRequest(
+    val title: String,
+    val description: String
+)
+

@@ -94,6 +94,261 @@ class BackendRepository {
 
     fun getCampaign(campaignId: String): Campaign? = DatabaseFactory.read { campaignById(it, campaignId) }
 
+
+    fun createCampaign(adminUserId: String, input: Campaign): Campaign =
+        DatabaseFactory.transaction { connection ->
+            ensureAdmin(connection, adminUserId)
+            validateCampaignInput(input)
+            val campaignId = input.id.trim().ifBlank { newId() }
+            val organizer = input.organizer.copy(id = input.organizer.id.trim().ifBlank { newId() })
+            val species = input.species.map { it.copy(id = it.id.trim().ifBlank { newId() }) }
+            upsertOrganizer(connection, organizer)
+            connection.prepareStatement(
+                """INSERT INTO campaigns (
+                    id, title, description, location, category, image_url, organizer_id, is_land_verified,
+                    price_per_tree, points_per_tree, target_tree_count, funded_tree_count, reserved_tree_count,
+                    planted_tree_count, status, submitted_at_epoch_millis, approved_at_epoch_millis,
+                    starts_at_epoch_millis, ends_at_epoch_millis
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'DRAFT', NULL, NULL, ?, ?)""".trimIndent()
+            ).use { statement ->
+                statement.setString(1, campaignId)
+                statement.setString(2, input.title.trim())
+                statement.setString(3, input.description.trim())
+                statement.setString(4, input.location.trim())
+                statement.setString(5, input.category.name)
+                statement.setString(6, input.imageUrl)
+                statement.setString(7, organizer.id)
+                statement.setBoolean(8, input.isLandVerified)
+                statement.setLong(9, input.pricePerTree)
+                statement.setInt(10, input.pointsPerTree)
+                statement.setInt(11, input.targetTreeCount)
+                statement.setLong(12, input.startsAtEpochMillis)
+                statement.setLong(13, input.endsAtEpochMillis)
+                statement.executeUpdate()
+            }
+            replaceCampaignSpecies(connection, campaignId, species)
+            replaceCampaignUpdates(connection, campaignId, input.updates)
+            campaignById(connection, campaignId) ?: error("Created campaign could not be loaded")
+        }
+
+    fun updateCampaign(adminUserId: String, campaignId: String, input: Campaign): Campaign =
+        DatabaseFactory.transaction { connection ->
+            ensureAdmin(connection, adminUserId)
+            val exists = connection.prepareStatement("SELECT id FROM campaigns WHERE id = ? FOR UPDATE").use { statement ->
+                statement.setString(1, campaignId)
+                statement.executeQuery().use { it.next() }
+            }
+            if (!exists) throw ApiException(404, "Campaign not found")
+            val current = campaignById(connection, campaignId) ?: throw ApiException(404, "Campaign not found")
+            validateCampaignInput(input)
+            if (input.targetTreeCount.toLong() < current.fundedTreeCount.toLong() + current.reservedTreeCount.toLong()) {
+                throw ApiException(409, "Target tree count cannot be lower than funded and reserved trees")
+            }
+            val organizer = input.organizer.copy(id = input.organizer.id.trim().ifBlank { current.organizer.id })
+            val species = input.species.map { it.copy(id = it.id.trim().ifBlank { newId() }) }
+            upsertOrganizer(connection, organizer)
+            connection.prepareStatement(
+                """UPDATE campaigns SET title = ?, description = ?, location = ?, category = ?, image_url = ?,
+                   organizer_id = ?, is_land_verified = ?, price_per_tree = ?, points_per_tree = ?,
+                   target_tree_count = ?, starts_at_epoch_millis = ?, ends_at_epoch_millis = ? WHERE id = ?""".trimIndent()
+            ).use { statement ->
+                statement.setString(1, input.title.trim())
+                statement.setString(2, input.description.trim())
+                statement.setString(3, input.location.trim())
+                statement.setString(4, input.category.name)
+                statement.setString(5, input.imageUrl)
+                statement.setString(6, organizer.id)
+                statement.setBoolean(7, input.isLandVerified)
+                statement.setLong(8, input.pricePerTree)
+                statement.setInt(9, input.pointsPerTree)
+                statement.setInt(10, input.targetTreeCount)
+                statement.setLong(11, input.startsAtEpochMillis)
+                statement.setLong(12, input.endsAtEpochMillis)
+                statement.setString(13, campaignId)
+                statement.executeUpdate()
+            }
+            replaceCampaignSpecies(connection, campaignId, species)
+            campaignById(connection, campaignId) ?: error("Updated campaign could not be loaded")
+        }
+
+    fun listCampaignsForAdmin(adminUserId: String): List<Campaign> = DatabaseFactory.read { connection ->
+        ensureAdmin(connection, adminUserId)
+        val ids = connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT id FROM campaigns ORDER BY starts_at_epoch_millis DESC").use { result ->
+                buildList { while (result.next()) add(result.getString("id")) }
+            }
+        }
+        ids.mapNotNull { campaignById(connection, it) }
+    }
+
+    fun submitCampaign(adminUserId: String, campaignId: String): Campaign =
+        changeCampaignStatus(adminUserId, campaignId, setOf(CampaignStatus.DRAFT, CampaignStatus.REJECTED), CampaignStatus.PENDING_REVIEW, true)
+
+    fun approveCampaign(adminUserId: String, campaignId: String): Campaign =
+        changeCampaignStatus(adminUserId, campaignId, setOf(CampaignStatus.PENDING_REVIEW), CampaignStatus.ACTIVE, false)
+
+    fun rejectCampaign(adminUserId: String, campaignId: String): Campaign =
+        changeCampaignStatus(adminUserId, campaignId, setOf(CampaignStatus.PENDING_REVIEW), CampaignStatus.REJECTED, false)
+
+    private fun changeCampaignStatus(
+        adminUserId: String,
+        campaignId: String,
+        allowedCurrentStatuses: Set<CampaignStatus>,
+        newStatus: CampaignStatus,
+        setSubmittedAt: Boolean
+    ): Campaign = DatabaseFactory.transaction { connection ->
+        ensureAdmin(connection, adminUserId)
+        val current = connection.prepareStatement("SELECT status FROM campaigns WHERE id = ? FOR UPDATE").use { statement ->
+            statement.setString(1, campaignId)
+            statement.executeQuery().use { result ->
+                if (!result.next()) throw ApiException(404, "Campaign not found")
+                CampaignStatus.valueOf(result.getString("status"))
+            }
+        }
+        if (current !in allowedCurrentStatuses) {
+            throw ApiException(409, "Campaign cannot transition from $current to $newStatus")
+        }
+        val timestamp = now()
+        val sql = if (setSubmittedAt) {
+            "UPDATE campaigns SET status = ?, submitted_at_epoch_millis = ?, approved_at_epoch_millis = NULL WHERE id = ?"
+        } else if (newStatus == CampaignStatus.ACTIVE) {
+            "UPDATE campaigns SET status = ?, approved_at_epoch_millis = ? WHERE id = ?"
+        } else {
+            "UPDATE campaigns SET status = ? WHERE id = ?"
+        }
+        connection.prepareStatement(sql).use { statement ->
+            statement.setString(1, newStatus.name)
+            if (setSubmittedAt || newStatus == CampaignStatus.ACTIVE) {
+                statement.setLong(2, timestamp)
+                statement.setString(3, campaignId)
+            } else {
+                statement.setString(2, campaignId)
+            }
+            statement.executeUpdate()
+        }
+        campaignById(connection, campaignId) ?: error("Updated campaign could not be loaded")
+    }
+
+    fun addCampaignUpdate(adminUserId: String, campaignId: String, title: String, description: String): Campaign =
+        DatabaseFactory.transaction { connection ->
+            ensureAdmin(connection, adminUserId)
+            val exists = connection.prepareStatement("SELECT id FROM campaigns WHERE id = ? FOR UPDATE").use { statement ->
+                statement.setString(1, campaignId)
+                statement.executeQuery().use { it.next() }
+            }
+            if (!exists) throw ApiException(404, "Campaign not found")
+            val normalizedTitle = title.trim()
+            val normalizedDescription = description.trim()
+            if (normalizedTitle.isBlank() || normalizedTitle.length > 120) throw ApiException(400, "Update title must contain 1 to 120 characters")
+            if (normalizedDescription.isBlank() || normalizedDescription.length > 5000) throw ApiException(400, "Update description must contain 1 to 5000 characters")
+            connection.prepareStatement(
+                "INSERT INTO campaign_updates (id, campaign_id, title, description, posted_at_epoch_millis) VALUES (?, ?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, newId())
+                statement.setString(2, campaignId)
+                statement.setString(3, normalizedTitle)
+                statement.setString(4, normalizedDescription)
+                statement.setLong(5, now())
+                statement.executeUpdate()
+            }
+            campaignById(connection, campaignId) ?: error("Updated campaign could not be loaded")
+        }
+
+    private fun ensureAdmin(connection: Connection, adminUserId: String) {
+        val isAdmin = connection.prepareStatement("SELECT is_admin FROM users WHERE id = ?").use { statement ->
+            statement.setString(1, adminUserId)
+            statement.executeQuery().use { result -> result.next() && result.getBoolean("is_admin") }
+        }
+        if (!isAdmin) throw ApiException(403, "Administrator access required")
+    }
+
+    private fun validateCampaignInput(campaign: Campaign) {
+        if (campaign.title.isBlank() || campaign.title.length > 160) throw ApiException(400, "Campaign title must contain 1 to 160 characters")
+        if (campaign.description.isBlank() || campaign.description.length > 10000) throw ApiException(400, "Campaign description must contain 1 to 10000 characters")
+        if (campaign.location.isBlank() || campaign.location.length > 160) throw ApiException(400, "Campaign location must contain 1 to 160 characters")
+        if (campaign.organizer.name.isBlank() || campaign.organizer.name.length > 160) throw ApiException(400, "Organizer name must contain 1 to 160 characters")
+        if (campaign.pricePerTree < 0L || campaign.pointsPerTree < 0 || campaign.targetTreeCount <= 0) throw ApiException(400, "Campaign price, points, and target are invalid")
+        if (campaign.endsAtEpochMillis <= campaign.startsAtEpochMillis) throw ApiException(400, "Campaign end time must be after its start time")
+        campaign.species.forEach {
+            if (it.name.isBlank() || it.scientificName.isBlank()) throw ApiException(400, "Tree species name and scientific name are required")
+            if (it.co2KgPerYear < 0.0 || it.growthMinMetersPerYear < 0.0 || it.growthMaxMetersPerYear < it.growthMinMetersPerYear) {
+                throw ApiException(400, "Tree species measurements are invalid")
+            }
+        }
+    }
+
+    private fun upsertOrganizer(connection: Connection, organizer: Organizer) {
+        connection.prepareStatement(
+            """INSERT INTO organizers (id, name, is_verified, instagram_url, focus_area) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, is_verified = EXCLUDED.is_verified,
+               instagram_url = EXCLUDED.instagram_url, focus_area = EXCLUDED.focus_area""".trimIndent()
+        ).use { statement ->
+            statement.setString(1, organizer.id)
+            statement.setString(2, organizer.name.trim())
+            statement.setBoolean(3, organizer.isVerified)
+            statement.setString(4, organizer.instagramUrl)
+            statement.setString(5, organizer.focusArea)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun replaceCampaignSpecies(connection: Connection, campaignId: String, species: List<TreeSpecies>) {
+        connection.prepareStatement("DELETE FROM campaign_species WHERE campaign_id = ?").use { statement ->
+            statement.setString(1, campaignId)
+            statement.executeUpdate()
+        }
+        species.forEachIndexed { index, treeSpecies ->
+            connection.prepareStatement(
+                """INSERT INTO tree_species (id, name, scientific_name, description, co2_kg_per_year, growth_min_meters_per_year, growth_max_meters_per_year)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, scientific_name = EXCLUDED.scientific_name,
+                   description = EXCLUDED.description, co2_kg_per_year = EXCLUDED.co2_kg_per_year,
+                   growth_min_meters_per_year = EXCLUDED.growth_min_meters_per_year,
+                   growth_max_meters_per_year = EXCLUDED.growth_max_meters_per_year""".trimIndent()
+            ).use { statement ->
+                statement.setString(1, treeSpecies.id)
+                statement.setString(2, treeSpecies.name.trim())
+                statement.setString(3, treeSpecies.scientificName.trim())
+                statement.setString(4, treeSpecies.description.trim())
+                statement.setDouble(5, treeSpecies.co2KgPerYear)
+                statement.setDouble(6, treeSpecies.growthMinMetersPerYear)
+                statement.setDouble(7, treeSpecies.growthMaxMetersPerYear)
+                statement.executeUpdate()
+            }
+            connection.prepareStatement(
+                "INSERT INTO campaign_species (campaign_id, species_id, display_order) VALUES (?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, campaignId)
+                statement.setString(2, treeSpecies.id)
+                statement.setInt(3, index)
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    private fun replaceCampaignUpdates(connection: Connection, campaignId: String, updates: List<CampaignUpdate>) {
+        connection.prepareStatement("DELETE FROM campaign_updates WHERE campaign_id = ?").use { statement ->
+            statement.setString(1, campaignId)
+            statement.executeUpdate()
+        }
+        updates.forEach { update ->
+            val title = update.title.trim()
+            val description = update.description.trim()
+            if (title.isNotBlank() && description.isNotBlank()) {
+                connection.prepareStatement(
+                    "INSERT INTO campaign_updates (id, campaign_id, title, description, posted_at_epoch_millis) VALUES (?, ?, ?, ?, ?)"
+                ).use { statement ->
+                    statement.setString(1, update.id.trim().ifBlank { newId() })
+                    statement.setString(2, campaignId)
+                    statement.setString(3, title)
+                    statement.setString(4, description)
+                    statement.setLong(5, update.postedAtEpochMillis.takeIf { it > 0L } ?: now())
+                    statement.executeUpdate()
+                }
+            }
+        }
+    }
+
     private fun campaignById(connection: Connection, campaignId: String): Campaign? {
         val base = connection.prepareStatement(
             """SELECT c.*, o.name AS organizer_name, o.is_verified AS organizer_is_verified,

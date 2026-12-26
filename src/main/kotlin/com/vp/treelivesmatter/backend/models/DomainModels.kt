@@ -1,6 +1,7 @@
 package com.vp.treelivesmatter.backend.models
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 data class Organizer(
@@ -57,11 +58,11 @@ data class Campaign(
     val approvedAtEpochMillis: Long?,
     val startsAtEpochMillis: Long,
     val endsAtEpochMillis: Long,
-    val reservedTreeCount: Int = 0,
+    @Transient val reservedTreeCount: Int = 0,
     val updates: List<CampaignUpdate> = emptyList()
 ) {
     val remainingTreeCount: Int
-        get() = (targetTreeCount - fundedTreeCount - reservedTreeCount).coerceAtLeast(0)
+        get() = (targetTreeCount - fundedTreeCount).coerceAtLeast(0)
 
     val fundedPercent: Int
         get() = if (targetTreeCount == 0) 0 else ((fundedTreeCount.toLong() * 100L) / targetTreeCount).toInt().coerceIn(0, 100)

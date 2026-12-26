@@ -22,6 +22,7 @@ fun Route.apiRoutes(
 ) {
     val auth = AuthController(authService)
     val campaigns = CampaignController(campaignService)
+    val campaignAdmin = CampaignAdminController(campaignService, jwtService)
     val users = UserController(userService, jwtService)
     val donations = DonationController(donationService, jwtService)
     val paymentAdmin = PaymentAdminController(donationService, jwtService)
@@ -41,6 +42,16 @@ fun Route.apiRoutes(
         route("/campaigns") {
             get { campaigns.list(call) }
             get("/{id}") { campaigns.get(call) }
+        }
+
+        route("/admin/campaigns") {
+            get { campaignAdmin.list(call) }
+            post { campaignAdmin.create(call) }
+            put("/{id}") { campaignAdmin.update(call) }
+            post("/{id}/submit") { campaignAdmin.submit(call) }
+            post("/{id}/approve") { campaignAdmin.approve(call) }
+            post("/{id}/reject") { campaignAdmin.reject(call) }
+            post("/{id}/updates") { campaignAdmin.addUpdate(call) }
         }
 
         route("/profile") {

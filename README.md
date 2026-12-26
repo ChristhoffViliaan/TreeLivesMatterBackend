@@ -64,6 +64,13 @@ All endpoints are under `/api`.
 | POST | `/auth/login` | No | Log in and return a JWT |
 | GET | `/campaigns` | No | List campaigns currently open for donations |
 | GET | `/campaigns/{id}` | No | Get campaign details, organizer, species, and updates |
+| GET | `/admin/campaigns` | Admin | List all campaigns, including drafts and campaigns under review |
+| POST | `/admin/campaigns` | Admin | Create a campaign as `DRAFT` |
+| PUT | `/admin/campaigns/{id}` | Admin | Update campaign details without changing funding counters or review status |
+| POST | `/admin/campaigns/{id}/submit` | Admin | Submit a draft or rejected campaign for review |
+| POST | `/admin/campaigns/{id}/approve` | Admin | Approve a pending campaign and make it active |
+| POST | `/admin/campaigns/{id}/reject` | Admin | Reject a pending campaign |
+| POST | `/admin/campaigns/{id}/updates` | Admin | Append a campaign progress update |
 | GET | `/profile` | Yes | Get the current user's profile |
 | PUT | `/profile` | Yes | Update display name, profile image, and consent |
 | GET | `/donations` | Yes | List the current user's donations |
@@ -108,6 +115,8 @@ Registration passwords must contain 9 to 72 UTF-8 bytes because BCrypt has a 72-
   "paymentMethod": "QRIS"
 }
 ```
+
+The Android `DonationRepository.createDonation(donation)` method may send the full `Donation` model. The endpoint reads only `campaignId`, `treeCount`, and the optional `paymentMethod`; if `paymentMethod` is omitted, it defaults to `OTHER`. The authenticated account determines the donor. The endpoint returns a `CreateDonationResponse`, so the Android repository should return `response.donation`.
 
 The server calculates the amount, 90% planting share, 10% platform fee, Leaf Points, and estimated CO2 impact. The client must not send its own calculated amount.
 
@@ -166,8 +175,34 @@ Deploy the backend behind an HTTPS reverse proxy or load balancer. Do not expose
 
 The backend does not include an admin-creation endpoint. Keep admin-role changes restricted to trusted database operators.
 
-## Android app compatibility
+## Android repository compatibility
 
-The response models now include `Campaign.reservedTreeCount`, `Payment.reviewedByUserId`, `Payment.reviewedAtEpochMillis`, `Payment.reviewNote`, and `UserProfile.isAdmin`. Update the Android data models to include these properties or configure the Android JSON parser to ignore unknown keys.
+The campaign API uses the Android `Campaign` structure: organizer, tree species, and campaign updates are nested in the campaign response. The `CampaignCategory` enum supports `FOREST`, `COASTAL`, and `URBAN`. The backend keeps `reserved_tree_count` internally for donation capacity control, but it is not serialized in the public `Campaign` response. The public campaign `remainingTreeCount` is based on target minus funded trees, matching the Android model.
 
-Profile updates retain the existing image if `profileImageUri` is omitted. Send `clearProfileImage: true` when the user explicitly removes it.
+Campaign creation and editing accept the full `Campaign` JSON model. Creation always starts as `DRAFT`; client-supplied funding counts, reservation counts, and review timestamps are ignored. Updating a campaign preserves its existing status and funding counters. Use the separate submit, approve, and reject routes for status transitions. Campaign updates are appended through the dedicated updates route and are not deleted when the main campaign details are edited.
+
+| Android repository function | Backend request | Response handling |
+|---|---|---|
+| `CampaignRepository.getActiveCampaigns()` | `GET /api/campaigns` | `List<Campaign>` |
+| `CampaignRepository.getCampaignById(id)` | `GET /api/campaigns/{id}` | `Campaign` |
+| `CampaignRepository.createCampaign(campaign)` | `POST /api/admin/campaigns` | `Campaign` |
+| `CampaignRepository.updateCampaign(campaign)` | `PUT /api/admin/campaigns/{id}` | `Campaign` |
+| `DonationRepository.createDonation(donation)` | `POST /api/donations` | Unwrap `CreateDonationResponse.donation` |
+| `DonationRepository.getDonationById(id)` | `GET /api/donations/{id}` | `Donation` |
+| `DonationRepository.getDonationsForUser(userId)` | `GET /api/donations` | `List<Donation>` for the token owner |
+| `LeafPointRepository.getTransactionsForUser(userId)` | `GET /api/leaf-points/transactions` | `List<LeafPointTransaction>` for the token owner |
+| `LeafPointRepository.getBalanceForUser(userId)` | `GET /api/leaf-points/balance` | Unwrap `LeafPointBalanceResponse.balance` |
+| `LeafPointRepository.getAvailableRewards()` | `GET /api/rewards` | `List<LeafReward>` |
+| `LeafPointRepository.redeemReward(userId, rewardId)` | `POST /api/rewards/{id}/redeem` | Unwrap `RedeemRewardResponse.transaction` |
+| `PaymentRepository.getPaymentById(id)` | `GET /api/payments/{id}` | Unwrap `PaymentWithDonation.payment` |
+| `PaymentRepository.getPaymentForDonation(id)` | `GET /api/payments/by-donation/{id}` | Unwrap `PaymentWithDonation.payment` |
+| `TreeRepository.getTreesForUser(userId)` | `GET /api/trees` | `List<FundedTree>` for the token owner |
+| `TreeRepository.getTreeUpdates(treeId)` | `GET /api/trees/{id}/updates` | `List<TreeUpdate>` if owned by the token owner |
+| `UserRepository.getProfile(userId)` | `GET /api/profile` | `UserProfile` for the token owner |
+| `UserRepository.saveProfile(profile)` | `PUT /api/profile` | `UserProfile` |
+
+The user-ID parameters in the Android interfaces are not used to select another account on the server. Authenticated endpoints always derive the account from the JWT, preventing a client from reading or changing another user's data. The Android repository can keep the existing method signatures, but should use the current access token and call the current-user endpoint without relying on the passed `userId`.
+
+Payment creation occurs as part of `POST /api/donations`; there is deliberately no general-purpose client `savePayment` endpoint. The client must not be able to mark a payment as paid or write arbitrary payment state. Keep `PaymentRepository.savePayment(payment)` as a local-cache operation, or remove it from the remote repository interface. Only the admin review endpoints can approve or reject a payment. For payment reads, unwrap the `payment` field from `PaymentWithDonation`.
+
+The `CampaignRepository.createCampaign` and `updateCampaign` methods require an administrator JWT. Profile updates retain the existing image if `profileImageUri` is omitted. Send `clearProfileImage: true` when the user explicitly removes it. The profile update endpoint only uses `displayName`, `profileImageUri`, `clearProfileImage`, and `consent`; it ignores other read-only `UserProfile` properties such as Leaf Points and admin status.
